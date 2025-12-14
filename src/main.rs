@@ -229,10 +229,7 @@ fn parse_line(line: &str, main_re: &Regex, msg_re: &Regex) -> Option<LogEntry> {
 }
 
 async fn index_handler() -> Html<String> {
-    match std::fs::read_to_string("index.html") {
-        Ok(content) => Html(content),
-        Err(_) => Html("<h1>Error loading index.html</h1>".to_string()),
-    }
+    Html(include_str!("../index.html").to_string())
 }
 
 async fn ws_handler(
