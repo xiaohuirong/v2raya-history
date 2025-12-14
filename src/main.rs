@@ -24,9 +24,13 @@ const INITIAL_READ_BYTES: i64 = 100 * 1024; // Read last 100KB for history
 #[derive(Clone, Serialize, Debug)]
 struct LogEntry {
     time: String,
-    level: String,
-    source: String,
-    message: String,
+    level: String, // Keep for potential future use or debugging, but not displayed by default
+    source_file: String, // Keep for potential future use or debugging, but not displayed by default
+    from_addr: Option<String>,
+    dest_addr: Option<String>,
+    protocol: Option<String>, // New field for protocol
+    proxy_method: Option<String>,
+    raw_message: String, // Original full message
 }
 
 #[derive(Clone, Deserialize, Debug)]
@@ -96,11 +100,19 @@ async fn main() {
         tx: tx.clone(),
     };
 
-    // Parse Regex
-    let re = Arc::new(
+    // Parse Regexes
+    let main_re = Arc::new(
         Regex::new(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+\[([A-Z])\]\s+\[(.*?)\]\s+(.*)$")
-            .expect("Invalid Regex"),
+            .expect("Invalid main regex"),
     );
+    // New regex to capture from_addr, protocol, dest_addr, proxy_method
+    // Example: "from 10.69.59.57:45308 accepted tcp:142.250.73.138:80 [transparent -> proxy]"
+    // Groups: 1:from_addr, 2:protocol (optional), 3:dest_addr, 4:proxy_method
+    let msg_re = Arc::new(
+        Regex::new(r"from (\S+?) accepted (?:(\S+?):)?(\S+?) \[(.*?)]$")
+            .expect("Invalid message regex"),
+    );
+
 
     // Initial Load
     {
@@ -123,7 +135,7 @@ async fn main() {
 
                 let mut temp_history = history.write().await;
                 for line in lines.filter_map(Result::ok) {
-                    if let Some(entry) = parse_line(&line, &re) {
+                    if let Some(entry) = parse_line(&line, &main_re, &msg_re) {
                         temp_history.push_back(entry);
                         if temp_history.len() > HISTORY_SIZE {
                             temp_history.pop_front();
@@ -139,7 +151,8 @@ async fn main() {
 
     // Spawn Watcher Task
     let state_clone = state.clone();
-    let re_clone = re.clone();
+    let main_re_clone = main_re.clone();
+    let msg_re_clone = msg_re.clone();
     let log_file_path_clone = log_file_path.clone();
     tokio::spawn(async move {
         let mut lines = MuxedLines::new().expect("Failed to create MuxedLines");
@@ -148,7 +161,7 @@ async fn main() {
         println!("Watching {}", log_file_path_clone);
 
         while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(entry) = parse_line(line.line(), &re_clone) {
+            if let Some(entry) = parse_line(line.line(), &main_re_clone, &msg_re_clone) {
                 // Update history
                 {
                     let mut h = state_clone.history.write().await;
@@ -175,13 +188,31 @@ async fn main() {
     axum::serve(listener, app).await.unwrap();
 }
 
-fn parse_line(line: &str, re: &Regex) -> Option<LogEntry> {
-    // Regex: ^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+\[([A-Z])\]\s+\[(.*?)\]\s+(.*)$
-    re.captures(line).map(|caps| LogEntry {
-        time: caps.get(1).map_or("", |m| m.as_str()).to_string(),
-        level: caps.get(2).map_or("", |m| m.as_str()).to_string(),
-        source: caps.get(3).map_or("", |m| m.as_str()).to_string(),
-        message: caps.get(4).map_or("", |m| m.as_str()).to_string(),
+fn parse_line(line: &str, main_re: &Regex, msg_re: &Regex) -> Option<LogEntry> {
+    main_re.captures(line).map(|caps| {
+        let raw_message = caps.get(4).map_or("", |m| m.as_str()).to_string();
+        let mut from_addr = None;
+        let mut dest_addr = None;
+        let mut protocol = None;
+        let mut proxy_method = None;
+
+        if let Some(msg_caps) = msg_re.captures(&raw_message) {
+            from_addr = msg_caps.get(1).map(|m| m.as_str().to_string());
+            protocol = msg_caps.get(2).map(|m| m.as_str().to_string());
+            dest_addr = msg_caps.get(3).map(|m| m.as_str().to_string());
+            proxy_method = msg_caps.get(4).map(|m| m.as_str().to_string());
+        }
+
+        LogEntry {
+            time: caps.get(1).map_or("", |m| m.as_str()).to_string(),
+            level: caps.get(2).map_or("", |m| m.as_str()).to_string(),
+            source_file: caps.get(3).map_or("", |m| m.as_str()).to_string(),
+            from_addr,
+            dest_addr,
+            protocol,
+            proxy_method,
+            raw_message,
+        }
     })
 }
 
@@ -203,6 +234,8 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     // Send history first
     let history_json = {
         let h = state.history.read().await;
+        // The frontend expects an array, even if it's a single LogEntry, for initial load.
+        // We're sending VecDeque<LogEntry>, which serializes to JSON array.
         serde_json::to_string(&*h).unwrap_or_default()
     };
     
