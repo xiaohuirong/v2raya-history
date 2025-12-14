@@ -1,0 +1,14 @@
+[Unit]
+Description=v2raya-history service
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/var/lib/v2raya-history
+ExecStart=/usr/bin/v2raya-history /etc/v2raya-history/config.toml
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
