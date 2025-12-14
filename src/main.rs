@@ -12,6 +12,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
+    env,
     fs::File,
     io::{BufRead, BufReader, Seek, SeekFrom},
     sync::Arc,
@@ -56,10 +57,10 @@ fn default_log_file() -> String {
 }
 
 impl Config {
-    fn load() -> Self {
-        if let Ok(content) = std::fs::read_to_string("config.toml") {
+    fn load(path: &str) -> Self {
+        if let Ok(content) = std::fs::read_to_string(path) {
             toml::from_str(&content).unwrap_or_else(|e| {
-                eprintln!("Failed to parse config.toml: {}, using defaults", e);
+                eprintln!("Failed to parse config file {}: {}, using defaults", path, e);
                 Config {
                     port: default_port(),
                     host: default_host(),
@@ -67,7 +68,7 @@ impl Config {
                 }
             })
         } else {
-            println!("config.toml not found, using defaults");
+            println!("Config file {} not found, using defaults", path);
             Config {
                 port: default_port(),
                 host: default_host(),
@@ -88,8 +89,19 @@ async fn main() {
     // Initialize tracing
     tracing_subscriber::fmt::init();
 
-    let config = Config::load();
-    println!("Configuration loaded: {:?}", config);
+    let args: Vec<String> = env::args().collect();
+    let mut config_path = "config.toml".to_string();
+
+    if args.len() > 1 {
+        if args[1] == "-h" || args[1] == "--help" {
+            println!("Usage: {} [config_file_path]", args[0]);
+            return;
+        }
+        config_path = args[1].clone();
+    }
+
+    let config = Config::load(&config_path);
+    println!("Configuration loaded from {}: {:?}", config_path, config);
     let log_file_path = config.log_file.clone();
 
     // Setup state
