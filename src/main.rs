@@ -1,0 +1,222 @@
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        State,
+    },
+    response::{Html, IntoResponse},
+    routing::get,
+    Router,
+};
+use linemux::MuxedLines;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::VecDeque,
+    fs::File,
+    io::{BufRead, BufReader, Seek, SeekFrom},
+    sync::Arc,
+};
+use tokio::sync::{broadcast, RwLock};
+
+const HISTORY_SIZE: usize = 1000;
+const INITIAL_READ_BYTES: i64 = 100 * 1024; // Read last 100KB for history
+
+#[derive(Clone, Serialize, Debug)]
+struct LogEntry {
+    time: String,
+    level: String,
+    source: String,
+    message: String,
+}
+
+#[derive(Clone, Deserialize, Debug)]
+struct Config {
+    #[serde(default = "default_port")]
+    port: u16,
+    #[serde(default = "default_host")]
+    host: String,
+    #[serde(default = "default_log_file")]
+    log_file: String,
+}
+
+fn default_port() -> u16 {
+    3005
+}
+
+fn default_host() -> String {
+    "0.0.0.0".to_string()
+}
+
+fn default_log_file() -> String {
+    "v2raya.log".to_string()
+}
+
+impl Config {
+    fn load() -> Self {
+        if let Ok(content) = std::fs::read_to_string("config.toml") {
+            toml::from_str(&content).unwrap_or_else(|e| {
+                eprintln!("Failed to parse config.toml: {}, using defaults", e);
+                Config {
+                    port: default_port(),
+                    host: default_host(),
+                    log_file: default_log_file(),
+                }
+            })
+        } else {
+            println!("config.toml not found, using defaults");
+            Config {
+                port: default_port(),
+                host: default_host(),
+                log_file: default_log_file(),
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    history: Arc<RwLock<VecDeque<LogEntry>>>,
+    tx: broadcast::Sender<LogEntry>,
+}
+
+#[tokio::main]
+async fn main() {
+    // Initialize tracing
+    tracing_subscriber::fmt::init();
+
+    let config = Config::load();
+    println!("Configuration loaded: {:?}", config);
+    let log_file_path = config.log_file.clone();
+
+    // Setup state
+    let (tx, _rx) = broadcast::channel(100);
+    let history = Arc::new(RwLock::new(VecDeque::with_capacity(HISTORY_SIZE)));
+    let state = AppState {
+        history: history.clone(),
+        tx: tx.clone(),
+    };
+
+    // Parse Regex
+    let re = Arc::new(
+        Regex::new(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+\[([A-Z])\]\s+\[(.*?)\]\s+(.*)$")
+            .expect("Invalid Regex"),
+    );
+
+    // Initial Load
+    {
+        if let Ok(file) = File::open(&log_file_path) {
+            let mut reader = BufReader::new(file);
+            let file_len = reader.seek(SeekFrom::End(0)).unwrap_or(0);
+            
+            let seek_start = if file_len > INITIAL_READ_BYTES as u64 {
+                -(INITIAL_READ_BYTES)
+            } else {
+                -(file_len as i64)
+            };
+            
+            if reader.seek(SeekFrom::End(seek_start)).is_ok() {
+                // Discard first partial line if we seeked to middle
+                let mut lines = reader.lines();
+                if seek_start != -(file_len as i64) {
+                    let _ = lines.next();
+                }
+
+                let mut temp_history = history.write().await;
+                for line in lines.filter_map(Result::ok) {
+                    if let Some(entry) = parse_line(&line, &re) {
+                        temp_history.push_back(entry);
+                        if temp_history.len() > HISTORY_SIZE {
+                            temp_history.pop_front();
+                        }
+                    }
+                }
+                println!("Loaded {} initial log lines.", temp_history.len());
+            }
+        } else {
+            println!("Log file {} not found, waiting for creation...", log_file_path);
+        }
+    }
+
+    // Spawn Watcher Task
+    let state_clone = state.clone();
+    let re_clone = re.clone();
+    let log_file_path_clone = log_file_path.clone();
+    tokio::spawn(async move {
+        let mut lines = MuxedLines::new().expect("Failed to create MuxedLines");
+        lines.add_file(&log_file_path_clone).await.expect("Failed to watch file");
+        
+        println!("Watching {}", log_file_path_clone);
+
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(entry) = parse_line(line.line(), &re_clone) {
+                // Update history
+                {
+                    let mut h = state_clone.history.write().await;
+                    h.push_back(entry.clone());
+                    if h.len() > HISTORY_SIZE {
+                        h.pop_front();
+                    }
+                }
+                // Broadcast
+                let _ = state_clone.tx.send(entry);
+            }
+        }
+    });
+
+    // Setup Router
+    let app = Router::new()
+        .route("/", get(index_handler))
+        .route("/ws", get(ws_handler))
+        .with_state(state);
+
+    let addr = format!("{}:{}", config.host, config.port);
+    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+    println!("Listening on http://{}", addr);
+    axum::serve(listener, app).await.unwrap();
+}
+
+fn parse_line(line: &str, re: &Regex) -> Option<LogEntry> {
+    // Regex: ^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+\[([A-Z])\]\s+\[(.*?)\]\s+(.*)$
+    re.captures(line).map(|caps| LogEntry {
+        time: caps.get(1).map_or("", |m| m.as_str()).to_string(),
+        level: caps.get(2).map_or("", |m| m.as_str()).to_string(),
+        source: caps.get(3).map_or("", |m| m.as_str()).to_string(),
+        message: caps.get(4).map_or("", |m| m.as_str()).to_string(),
+    })
+}
+
+async fn index_handler() -> Html<String> {
+    match std::fs::read_to_string("index.html") {
+        Ok(content) => Html(content),
+        Err(_) => Html("<h1>Error loading index.html</h1>".to_string()),
+    }
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(|socket| handle_socket(socket, state))
+}
+
+async fn handle_socket(mut socket: WebSocket, state: AppState) {
+    // Send history first
+    let history_json = {
+        let h = state.history.read().await;
+        serde_json::to_string(&*h).unwrap_or_default()
+    };
+    
+    if socket.send(Message::Text(history_json)).await.is_err() {
+        return;
+    }
+
+    // Subscribe to updates
+    let mut rx = state.tx.subscribe();
+
+    while let Ok(entry) = rx.recv().await {
+        let entry_json = serde_json::to_string(&entry).unwrap_or_default();
+        if socket.send(Message::Text(entry_json)).await.is_err() {
+            break;
+        }
+    }
+}

@@ -1,0 +1,4 @@
+# v2raya-history configuration
+port = 3005
+host = "0.0.0.0"
+log_file = "v2raya.log"
